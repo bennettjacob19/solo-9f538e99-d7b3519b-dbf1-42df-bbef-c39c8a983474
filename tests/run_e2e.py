@@ -18,6 +18,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -28,14 +29,20 @@ DATA = os.path.join(ROOT, "tests", "localdata")
 PORT = 8011
 BASE = f"http://127.0.0.1:{PORT}"
 ENV = dict(os.environ)
+# 默认用 tests/shim 垫片（无 Flask 环境亦可跑）；FLASK_BACKEND=real 时
+# 子进程改用已安装的真实 Flask（与 Docker 镜像同一栈）。
+_shim_path = os.path.join(ROOT, "tests", "shim")
+ENV["PYTHONPATH"] = ROOT if os.environ.get("FLASK_BACKEND") == "real" \
+    else _shim_path + os.pathsep + ROOT
 ENV.update(
-    PYTHONPATH=os.path.join(ROOT, "tests", "shim") + os.pathsep + ROOT,
     ARCHIVER_DATA=DATA,
     WEB_URL=BASE,
     PORT=str(PORT),
     HEARTBEAT_TIMEOUT="4",
     HEARTBEAT_INTERVAL="1",
     POLL_INTERVAL="0.5",
+    # 长轮询上限设短：既验证挂起/唤醒，又让 SIGTERM 后 worker 快速退出
+    CLAIM_WAIT_TIMEOUT="2",
     CHUNK_PAUSE="0.02",
 )
 
@@ -74,6 +81,21 @@ def http(method: str, path: str, payload=None, raw=False, timeout=10):
             return e.code, json.loads(body)
         except json.JSONDecodeError:
             return e.code, {"error": body.decode()}
+
+
+def http_form(path: str, fields: dict, timeout=10):
+    """以值班页表单方式 POST（application/x-www-form-urlencoded）。"""
+    data = urllib.parse.urlencode(fields).encode()
+    req = urllib.request.Request(BASE + path, data=data, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+
+
+def newest_task():
+    return http("GET", "/api/tasks")[1][0]
 
 
 def wait_until(desc, predicate, timeout=30):
@@ -270,6 +292,108 @@ def main():
             check("页面标注中断任务", "INTERRUPTED" in page and "强停时未发布" in page)
             check("页面含下载链接", f"/download/{tid1}" in page)
             check("页面含强停/重启命令", "docker compose kill archiver-1" in page)
+
+            print("== 10. 长轮询等待唤醒：空闲挂起、值班页派单、亲和与交错 ==")
+            wait_until(
+                "两个 worker 都挂在长轮询上",
+                lambda: http("GET", "/api/claim-stats")[1].get("claim_waiters") == 2,
+                timeout=15,
+            )
+            cstats = http("GET", "/api/claim-stats")[1]
+            check("claim-stats 显示 2 个等候者",
+                  cstats.get("claim_waiters") == 2 and
+                  set(cstats.get("claim_waiter_ids", [])) == {"archiver-1", "archiver-2"},
+                  str(cstats))
+            snap = snapshot()
+            check("snapshot 携带 waiting 标志且两 worker 均空闲等候",
+                  all(w["waiting"] for w in snap["workers"]) and snap["claim_waiters"] == 2,
+                  str(snap["workers"]))
+
+            # 立即领单用法：无单时必须立刻 404，不得被长轮询上限拖住
+            t0 = time.time()
+            code, body = http("POST", "/api/tasks/claim", {"worker_id": "archiver-1"})
+            immediate_elapsed = time.time() - t0
+            check("不带 wait 的立即领单无单即 404", code == 404 and body.get("error") == "no task",
+                  f"code={code} body={body}")
+            check("立即领单不阻塞（<2s）", immediate_elapsed < 2.0,
+                  f"elapsed={immediate_elapsed:.2f}s")
+
+            # 值班页表单派“任意单”（不选进程）：POST /tasks 表单，302 回首页
+            code, _ = http_form("/tasks", {"source_file": "app.log.1", "worker_id": ""})
+            check("值班页任意单表单提交成功（跟随重定向后 200）", code == 200, f"code={code}")
+            t_any = newest_task()["id"]
+            wait_until("页面任意单 DONE",
+                       lambda: next(t for t in http("GET", "/api/tasks")[1]
+                                    if t["id"] == t_any)["status"] == "DONE",
+                       timeout=20)
+            t_any_row = next(t for t in http("GET", "/api/tasks")[1] if t["id"] == t_any)
+            check("页面任意单被恰好一个进程领走",
+                  t_any_row["worker_id"] in ("archiver-1", "archiver-2"), str(t_any_row))
+
+            # 值班页表单派“指定单”给 archiver-2
+            code, _ = http_form("/tasks",
+                                {"source_file": "app.log.1", "worker_id": "archiver-2"})
+            check("值班页指定单表单提交成功", code == 200, f"code={code}")
+            t_spec = newest_task()["id"]
+            wait_until("页面指定单 DONE",
+                       lambda: next(t for t in http("GET", "/api/tasks")[1]
+                                    if t["id"] == t_spec)["status"] == "DONE",
+                       timeout=20)
+            t_spec_row = next(t for t in http("GET", "/api/tasks")[1] if t["id"] == t_spec)
+            check("指定单只由 archiver-2 领取",
+                  t_spec_row["worker_id"] == "archiver-2", str(t_spec_row))
+
+            # 交错批量：快速连续派 6 单（指定/任意混合），验证顺序、亲和与不重领
+            burst = [
+                ("app.log.1", None),
+                ("app.log.1", "archiver-1"),
+                ("app.log.1", None),
+                ("app.log.1", "archiver-2"),
+                ("app.log.1", "archiver-1"),
+                ("app.log.1", None),
+            ]
+            burst_ids = []
+            for src, wid in burst:
+                payload = {"source_file": src}
+                if wid:
+                    payload["worker_id"] = wid
+                code, created = http("POST", "/api/tasks", payload)
+                check(f"交错派单创建 {src}->{wid or '任意'}", code == 200)
+                burst_ids.append(created["id"])
+
+            def burst_all_done():
+                rows = {t["id"]: t for t in http("GET", "/api/tasks")[1]}
+                return all(rows[i]["status"] == "DONE" for i in burst_ids)
+
+            wait_until("6 个交错任务全部 DONE", burst_all_done, timeout=60)
+            rows = {t["id"]: t for t in http("GET", "/api/tasks")[1]}
+            affinity_ok = all(
+                rows[i]["worker_id"] == wid
+                for i, (_, wid) in zip(burst_ids, burst) if wid
+            )
+            arbitrary_claimed = all(
+                rows[i]["worker_id"] in ("archiver-1", "archiver-2")
+                for i, (_, wid) in zip(burst_ids, burst) if wid is None
+            )
+            check("交错指定单全部只被指定进程领取", affinity_ok,
+                  str({i: rows[i]["worker_id"] for i in burst_ids}))
+            check("交错任意单各被一个进程领取", arbitrary_claimed)
+            snap = snapshot()
+            # 第 2/5/6 组累计 3；本组页面 2 单 + 批量 6 单 = 8 单全部发布
+            check("长轮询组后累计归档数=11", snap["archived_total"] == 11, str(snap))
+            check("在途数回到 0", snap["inflight"] == 0)
+
+            wait_until(
+                "全部完成后两 worker 重新挂起",
+                lambda: http("GET", "/api/claim-stats")[1].get("claim_waiters") == 2,
+                timeout=15,
+            )
+            status, body, _ = http("GET", "/metrics", raw=True)
+            mtext = body.decode()
+            check("metrics 含长轮询等候仪表",
+                  "archiver_claim_waiting_workers 2" in mtext, mtext[:300])
+            check("metrics 含领单请求计数",
+                  'archiver_claim_requests_total{mode="long"}' in mtext)
 
         finally:
             for p in (w1, w2):

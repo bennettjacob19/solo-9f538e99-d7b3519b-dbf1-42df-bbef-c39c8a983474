@@ -5,6 +5,8 @@ services:
     environment:
       ARCHIVER_DATA: /data
       HEARTBEAT_TIMEOUT: "10"
+      # 空闲 worker 长轮询单次等待上限（秒）；派单会立即唤醒，此值仅作兜底
+      CLAIM_WAIT_TIMEOUT: "20"
       PORT: "8000"
     ports:
       - "8000:8000"

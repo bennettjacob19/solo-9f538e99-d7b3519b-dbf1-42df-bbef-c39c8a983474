@@ -1,7 +1,9 @@
 """归档 worker：无状态压缩进程，可被独立强停（SIGKILL）或重启。
 
 - 启动时向 web 注册并周期性发心跳；web 依据心跳超时判定死亡。
-- 轮询拉取任务，分块 gzip 到 tmp/，原子 rename 到 artifacts/ 后上报发布。
+- 空闲时以长轮询（POST /api/tasks/claim {"wait": true}）在 web 端挂起，
+  派单即被条件变量唤醒；单次等待有上限，到点重新挂起，不再每秒查队列。
+  领到任务后分块 gzip 到 tmp/，原子 rename 到 artifacts/ 后上报发布。
 - 被 SIGKILL 时 tmp 残留由 web 端在下次抓取回收时清理；在途任务由 web
   标记为 INTERRUPTED 并从在途数剔除，另一 worker 不受影响。
 """
@@ -24,6 +26,9 @@ WEB_URL = os.environ.get("WEB_URL", "http://web:8000").rstrip("/")
 WORKER_ID = os.environ.get("WORKER_ID", "archiver-1")
 HEARTBEAT_INTERVAL = float(os.environ.get("HEARTBEAT_INTERVAL", "2"))
 POLL_INTERVAL = float(os.environ.get("POLL_INTERVAL", "1"))
+# 长轮询 HTTP 读超时：必须略大于 web 端 CLAIM_WAIT_TIMEOUT（单次等待上限），
+# 让服务端的 404 先正常返回，而不是客户端先超时。
+CLAIM_REQUEST_TIMEOUT = float(os.environ.get("CLAIM_REQUEST_TIMEOUT", "45"))
 CHUNK_BYTES = 64 * 1024
 # 每块之间微睡，让大文件压缩持续数秒，便于演示“压缩中强停”
 CHUNK_PAUSE = float(os.environ.get("CHUNK_PAUSE", "0.05"))
@@ -106,11 +111,29 @@ def run() -> int:
     threading.Thread(target=_heartbeat_loop, daemon=True).start()
 
     while not _shutdown.is_set():
-        code, body = _request(
-            "POST", "/api/tasks/claim", {"worker_id": WORKER_ID}
-        )
-        if code == 404:
+        # 空闲时在服务端长轮询上挂起（wait=True）：不再每秒定时领单、
+        # 也不反复查队列；派单提交后 web 条件变量立即唤醒本请求。
+        # 服务端单次等待有上限（CLAIM_WAIT_TIMEOUT），到点回 404，
+        # 这里立刻重新挂起下一轮。
+        try:
+            code, body = _request(
+                "POST",
+                "/api/tasks/claim",
+                {"worker_id": WORKER_ID, "wait": True},
+                timeout=CLAIM_REQUEST_TIMEOUT,
+            )
+        except Exception as exc:  # web 重启/短暂不可用不应杀死 worker
+            print(f"[{WORKER_ID}] claim request failed: {exc}", flush=True)
             _shutdown.wait(POLL_INTERVAL)
+            continue
+        if code == 404:
+            # 服务端已在等待上限内确认无符合条件的任务；立即重新挂起，
+            # 期间没有任何定时领单或队列查询。
+            print(
+                f"[{WORKER_ID}] idle: no claimable task, "
+                "long-poll re-armed",
+                flush=True,
+            )
             continue
         if code != 200:
             print(f"[{WORKER_ID}] claim error {code}: {body}", flush=True)

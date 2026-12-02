@@ -22,6 +22,52 @@ from . import config
 _lock = threading.RLock()
 _conn: sqlite3.Connection | None = None
 
+# 长轮询唤醒机制：条件变量绑定在同一把 RLock 上。这样“领单方查完队列为空
+# 后进入 wait”与“派单方插入任务、提交、notify”相对于同一把锁串行化，
+# 即使派单恰好发生在某个进程开始等候的瞬间，唤醒也不会丢失
+# （派单先持锁则领单方首次查询就能看到任务；领单方先持锁则 wait 会原子
+# 释放锁，派单方随后的 notify 必然唤醒它）。
+_claim_cond = threading.Condition(_lock)
+# 当前正停在长轮询等待中的 worker_id 集合（仅在持有 _claim_cond/_lock 时读写）
+_claim_waiters: set[str] = set()
+
+# 进程内观测计数（web 单进程内有效，供 /api/claim-stats 与自测核对开销）
+_claim_stats = {
+    "heartbeat_requests": 0,   # 心跳 POST 次数（含领单接口顺带的心跳）
+    "claim_requests": 0,       # 领单请求总数
+    "claim_long_requests": 0,  # 长轮询领单请求数
+    "claim_immediate_requests": 0,  # 立即领单（不带 wait）请求数
+    "claim_granted": 0,        # 领到任务的次数
+    "claim_empty": 0,          # 空队列返回 404 的次数
+    "claim_db_checks": 0,      # 实际执行队列 SELECT 的次数
+}
+
+
+def claim_stats() -> dict:
+    """领单/心跳开销与当前等候者快照。"""
+    with _lock:
+        stats = dict(_claim_stats)
+        stats["claim_waiters"] = len(_claim_waiters)
+        stats["claim_waiter_ids"] = sorted(_claim_waiters)
+        return stats
+
+
+def record_claim_request(long_wait: bool) -> None:
+    with _lock:
+        _claim_stats["claim_requests"] += 1
+        if long_wait:
+            _claim_stats["claim_long_requests"] += 1
+        else:
+            _claim_stats["claim_immediate_requests"] += 1
+
+
+def record_claim_outcome(granted: bool) -> None:
+    with _lock:
+        if granted:
+            _claim_stats["claim_granted"] += 1
+        else:
+            _claim_stats["claim_empty"] += 1
+
 
 def get_conn() -> sqlite3.Connection:
     global _conn
@@ -103,6 +149,7 @@ def register_worker(worker_id: str) -> None:
 def heartbeat(worker_id: str) -> None:
     now = time.time()
     with _lock, get_conn() as conn:
+        _claim_stats["heartbeat_requests"] += 1
         cur = conn.execute(
             "UPDATE workers SET last_heartbeat = ? WHERE worker_id = ?",
             (now, worker_id),
@@ -164,6 +211,18 @@ def reaped_task_paths() -> list[str]:
 
 # ---------------------------------------------------------------- 任务生命周期
 
+def _notify_new_task(requested_worker: str | None) -> None:
+    """派单提交后唤醒等候中的领单方。调用方必须持有 _lock（即 _claim_cond）。
+
+    - 任意单（未指定进程）：广播唤醒所有等候者，由原子认领保证只有一个进程拿走；
+    - 指定单：仅当指定进程正在等候时广播（唤醒它；其他等候者醒来后按
+      ``worker_id`` 过滤会自动跳过该单）；若指定进程没在等候（正在压缩、
+      请求在途或尚未挂起），它下一次领单的首次查询就会拿到该单，无需唤醒。
+    """
+    if requested_worker is None or requested_worker in _claim_waiters:
+        _claim_cond.notify_all()
+
+
 def create_task(source_file: str, requested_worker: str | None) -> dict:
     now = time.time()
     task_id = uuid.uuid4().hex[:12]
@@ -176,13 +235,23 @@ def create_task(source_file: str, requested_worker: str | None) -> dict:
             (task_id, source_file, requested_worker, now, now),
         )
         conn.commit()
+        # 与插入/提交同一把锁内发通知：等候者的 check-then-wait 与本处互斥，
+        # 不会出现“已提交但通知早于 wait 被丢失”的交错。
+        _notify_new_task(requested_worker)
     return get_task(task_id)
 
 
 def claim_task(worker_id: str) -> dict | None:
-    """worker 拉取一个它可执行的任务（PENDING 且未指定其他 worker）。"""
+    """worker 拉取一个它可执行的任务（PENDING 且未指定其他 worker）。
+
+    领取顺序与认领原子性不变：按 ``created_at`` 升序取第一个符合
+    ``worker_id IS NULL OR worker_id = ?`` 的 PENDING 任务，再用
+    ``WHERE status='PENDING'`` 的条件 UPDATE 抢占；部分唯一索引兜底
+    同一 worker 至多一个 COMPRESSING。
+    """
     now = time.time()
     with _lock, get_conn() as conn:
+        _claim_stats["claim_db_checks"] += 1
         row = conn.execute(
             """
             SELECT id FROM tasks
@@ -210,6 +279,35 @@ def claim_task(worker_id: str) -> dict | None:
             conn.rollback()
             return None
         return get_task(row["id"])
+
+
+def wait_for_claim(worker_id: str, max_wait: float) -> dict | None:
+    """长轮询领单：先立即试领一次；无符合条件的任务则挂起等待派单唤醒。
+
+    - 单次等待总时长不超过 ``max_wait``（调用方传 ``config.CLAIM_WAIT_TIMEOUT``），
+      到点返回 None，由 web 层回 404、worker 重新发起一次长轮询；
+    - 等待期间不做定时队列查询：只有派单 notify（事件驱动）或等待上限到达时
+      才会回到循环里重新 ``claim_task``；
+    - check 与 wait 都在 ``_claim_cond``（即 ``_lock``）内，与
+      ``create_task`` 的提交+通知互斥，派单与“开始等候”交错也不会漏单；
+    - ``claim_task`` 用的是可重入 RLock，同线程在条件持锁期间调用安全。
+    """
+    deadline = time.monotonic() + max(0.0, float(max_wait))
+    with _claim_cond:
+        _claim_waiters.add(worker_id)
+        try:
+            while True:
+                task = claim_task(worker_id)
+                if task is not None:
+                    return task
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                # wait 会原子释放 _lock，让心跳/快照/其他请求的 DB 操作进行；
+                # 被 notify 或超时返回后重新持锁并复查队列。
+                _claim_cond.wait(remaining)
+        finally:
+            _claim_waiters.discard(worker_id)
 
 
 def publish_task(task_id: str, worker_id: str, artifact: str) -> bool:
@@ -304,6 +402,8 @@ def snapshot() -> dict:
                     "last_heartbeat": r["last_heartbeat"],
                     "heartbeat_age": round(now - r["last_heartbeat"], 1),
                     "inflight_task": dict(t) if t else None,
+                    # 正挂在长轮询上等待派单（无在途任务时的空闲态）
+                    "waiting": wid in _claim_waiters,
                 }
             )
         conn.commit()
@@ -316,4 +416,5 @@ def snapshot() -> dict:
             "done": done,
             "workers": workers,
             "reaped_task_ids": reaped,
+            "claim_waiters": len(_claim_waiters),
         }

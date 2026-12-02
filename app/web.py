@@ -108,15 +108,32 @@ def api_create_task():
 
 @app.post("/api/tasks/claim")
 def api_claim():
-    payload = request.get_json(force=True)
+    # silent=True：兼容空体/非 JSON 调用；测试垫片也已支持该参数
+    payload = request.get_json(force=True, silent=True) or {}
     worker_id = payload.get("worker_id", "")
     if worker_id not in config.WORKER_IDS:
         abort(400, "unknown worker")
-    db.heartbeat(worker_id)
-    task = db.claim_task(worker_id)
+    db.heartbeat(worker_id)  # 领单即心跳，保持原有语义
+    long_wait = bool(payload.get("wait", False))
+    db.record_claim_request(long_wait)
+    if long_wait:
+        # 空闲 worker 的长轮询：服务端在单次上限内挂起，派单即唤醒；
+        # 到上限仍无任务则返回与立即模式相同的 404，worker 重新挂起。
+        task = db.wait_for_claim(worker_id, config.CLAIM_WAIT_TIMEOUT)
+    else:
+        # 立即领单用法保持不变：只查一次队列，无单立刻 404（供脚本/手工调用）
+        task = db.claim_task(worker_id)
     if task is None:
+        db.record_claim_outcome(False)
         return jsonify({"error": "no task"}), 404
+    db.record_claim_outcome(True)
     return jsonify(task)
+
+
+@app.get("/api/claim-stats")
+def claim_stats():
+    """领单唤醒机制的进程内观测：请求/队列查询计数与当前等候者。"""
+    return jsonify(db.claim_stats())
 
 
 @app.post("/api/tasks/<task_id>/finish")
@@ -183,6 +200,47 @@ def metrics():
             f'archiver_worker_up{{worker_id="{w["worker_id"]}"}} '
             f"{1 if w['alive'] else 0}"
         )
+    cstats = db.claim_stats()
+    lines.append(
+        "# HELP archiver_claim_waiting_workers "
+        "Idle workers currently parked in a long-poll claim."
+    )
+    lines.append("# TYPE archiver_claim_waiting_workers gauge")
+    lines.append(f"archiver_claim_waiting_workers {cstats['claim_waiters']}")
+    lines.append(
+        "# HELP archiver_claim_requests_total "
+        "Claim HTTP requests handled by this web process (in-memory)."
+    )
+    lines.append("# TYPE archiver_claim_requests_total counter")
+    lines.append(
+        'archiver_claim_requests_total{mode="long"} '
+        f"{cstats['claim_long_requests']}"
+    )
+    lines.append(
+        'archiver_claim_requests_total{mode="immediate"} '
+        f"{cstats['claim_immediate_requests']}"
+    )
+    lines.append(
+        "# HELP archiver_claim_granted_total Claims that returned a task."
+    )
+    lines.append("# TYPE archiver_claim_granted_total counter")
+    lines.append(f"archiver_claim_granted_total {cstats['claim_granted']}")
+    lines.append(
+        "# HELP archiver_claim_empty_total Claims answered 404 with no task."
+    )
+    lines.append("# TYPE archiver_claim_empty_total counter")
+    lines.append(f"archiver_claim_empty_total {cstats['claim_empty']}")
+    lines.append(
+        "# HELP archiver_claim_db_checks_total "
+        "Queue SELECT attempts inside claim_task (in-memory)."
+    )
+    lines.append("# TYPE archiver_claim_db_checks_total counter")
+    lines.append(f"archiver_claim_db_checks_total {cstats['claim_db_checks']}")
+    lines.append(
+        "# HELP archiver_heartbeat_requests_total Heartbeat POSTs handled."
+    )
+    lines.append("# TYPE archiver_heartbeat_requests_total counter")
+    lines.append(f"archiver_heartbeat_requests_total {cstats['heartbeat_requests']}")
     lines.append(
         "# HELP archiver_snapshot_timestamp_seconds Unix timestamp of this snapshot."
     )
@@ -198,4 +256,10 @@ def create_app() -> Flask:
 
 
 if __name__ == "__main__":
-    create_app().run(host="0.0.0.0", port=int(os.environ.get("PORT", "8000")))
+    # threaded=True 是长轮询的必要条件：挂起的 /api/tasks/claim 占用一个
+    # 工作线程等待唤醒时，心跳、值班页、/metrics 与派单请求仍可并发处理。
+    create_app().run(
+        host="0.0.0.0",
+        port=int(os.environ.get("PORT", "8000")),
+        threaded=True,
+    )

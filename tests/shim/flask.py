@@ -96,7 +96,13 @@ class _Template:
         )
 
     def _parse(self, parts, i, stop):
-        """递归解析到 stop 词（if/for）或结尾。"""
+        """递归解析节点。
+
+        约定：遇到与 stop（"if"/"for"）配套的控制标签（else/elif/endif/endfor）
+        时，返回 ``(nodes, control_index)``，其中 control_index 指向该控制标签
+        本身（不消费），由 ``_parse_block`` 统一消费；stop=None 时遇到
+        endif/endfor/else/elif 即报错，走到结尾正常返回。
+        """
         nodes = []
         while i < len(parts):
             part = parts[i]
@@ -109,14 +115,10 @@ class _Template:
                 if head in ("if", "for"):
                     block, else_block, i = self._parse_block(parts, i + 1, head)
                     nodes.append((head, stmt, block, else_block))
-                elif head in ("endif", "endfor"):
-                    if stop not in ("if", "for"):
-                        raise SyntaxError(f"unexpected {head}")
-                    return nodes, i + 1
-                elif head in ("else", "elif"):
-                    if stop is None:
-                        raise SyntaxError(f"unexpected {head}")
-                    return nodes, i  # 交回上层 block 解析器
+                elif head in ("endif", "endfor", "else", "elif"):
+                    if stop in ("if", "for"):
+                        return nodes, i  # 控制标签留给 _parse_block
+                    raise SyntaxError(f"unexpected {head}")
                 else:
                     nodes.append(("stmt", stmt))
                     i += 1
@@ -128,21 +130,40 @@ class _Template:
         return nodes, i
 
     def _parse_block(self, parts, i, kind):
+        """解析一个 ``{% if %}``/``{% for %}`` 块到闭合标签之后。
+
+        返回 ``(body, else_block, next_i)``；``else_block`` 是节点列表或 None，
+        支持 ``{% else %}`` 与 ``{% elif %}`` 链（elif 折叠为 else 内的嵌套 if）。
+        """
         body, j = self._parse(parts, i, stop=kind)
-        else_block = None
-        # 现在 parts[j] 是 else/elif 或 endxxx
-        if parts[j].strip().startswith("{%"):
-            head = parts[j][2:-2].strip().split()[0]
-        else:
-            head = ""
-        if head in ("else", "elif"):
-            # 本项目模板未使用 elif；else 后直接是 body 直到 end
-            after, k = self._parse(parts, j + 1, stop=kind)
-            else_block = after
-            j = k
-        else:  # endif/endfor
-            j += 1
-        return body, else_block, j
+        else_block, next_i = self._parse_chain_tail(parts, j, kind)
+        return body, else_block, next_i
+
+    def _parse_chain_tail(self, parts, j, kind):
+        """j 指向主 body 之后遇到的第一个控制标签（elif/else/闭合）。
+
+        返回 ``(else_block, next_i)``：else_block 是挂到当前块节点 else 分支的
+        节点列表（无 else 时为 None）；next_i 为闭合标签之后的索引。
+        """
+        end_head = "endif" if kind == "if" else "endfor"
+        stmt = parts[j][2:-2].strip()
+        head = stmt.split()[0] if stmt else ""
+        if head == end_head:
+            return None, j + 1
+        if head == "else":
+            else_body, k = self._parse(parts, j + 1, stop=kind)
+            end_stmt = parts[k][2:-2].strip()
+            if end_stmt.split()[0] != end_head:
+                raise SyntaxError(f"expected {end_head}, got {end_stmt}")
+            return else_body, k + 1
+        if head == "elif":
+            elif_stmt = stmt
+            elif_body, k = self._parse(parts, j + 1, stop=kind)
+            # 剩余链作为该 elif 嵌套 if 的 else 分支
+            rest_else, next_i = self._parse_chain_tail(parts, k, kind)
+            nested = ("if", elif_stmt, elif_body, rest_else)
+            return [nested], next_i
+        raise SyntaxError(f"unexpected block tag {head}")
 
     def _emit(self, nodes, indent):
         pad = "    " * indent
@@ -156,7 +177,8 @@ class _Template:
             elif kind == "stmt":
                 out.append(f"{pad}{node[1]}\n")
             elif kind == "if":
-                cond = node[1][3:].strip()
+                # 节点 stmt 可能是 "if cond"（原始 if）或折叠进来的 "elif cond"
+                cond = re.sub(r"^(?:if|elif)\s+", "", node[1].strip())
                 out.append(f"{pad}if {self._expr(cond)}:\n")
                 body = self._emit(node[2], indent + 1)
                 out.append(body or f"{'    ' * (indent + 1)}pass\n")
@@ -229,8 +251,13 @@ class _Request:
         parsed = urllib.parse.parse_qs(self._raw.decode())
         self.form = {k: v[0] for k, v in parsed.items()}
 
-    def get_json(self, force=False):
-        return _json.loads(self._raw.decode())
+    def get_json(self, force=False, silent=False):
+        try:
+            return _json.loads(self._raw.decode())
+        except (_json.JSONDecodeError, UnicodeDecodeError):
+            if silent:
+                return None
+            raise
 
 
 class _RequestProxy:
@@ -317,9 +344,11 @@ class Flask:
         with open(os.path.join(self._find_template_dir(), name), encoding="utf-8") as f:
             return _Template(f.read(), self.jinja_env.globals).render(**ctx)
 
-    def run(self, host="127.0.0.1", port=5000):
+    def run(self, host="127.0.0.1", port=5000, **options):
         import socketserver
 
+        # 垫片默认即多线程服务器；真实 Flask 中由 threaded=True 开启，
+        # 长轮询挂起时心跳/页面/metrics 才能并发。其余选项（如 debug）忽略。
         class ThreadingWSGIServer(socketserver.ThreadingMixIn,
                                  wsgiref.simple_server.WSGIServer):
             daemon_threads = True
@@ -341,7 +370,7 @@ class Flask:
             for fn in self._before:
                 fn()
             result = handler(**kwargs)
-            resp = result if isinstance(result, _Response) else _Response(result)
+            resp = self._to_response(result)
         except _Response as r:
             resp = r
         except Exception as exc:
@@ -355,6 +384,25 @@ class Flask:
             list(resp.headers.items()) + [("Content-Length", str(len(resp.body)))],
         )
         return [resp.body]
+
+    @staticmethod
+    def _to_response(result):
+        """支持 Flask 视图返回 (response, status) / (body, status, headers) 元组。"""
+        if isinstance(result, _Response):
+            return result
+        if isinstance(result, tuple):
+            body, *rest = result
+            status = rest[0] if rest else 200
+            headers = rest[1] if len(rest) > 1 else None
+            if isinstance(body, _Response):
+                body.status = status
+                if headers:
+                    body.headers.update(headers)
+                return body
+            if not isinstance(body, (bytes, str)):
+                body = _json.dumps(body, ensure_ascii=False).encode()
+            return _Response(body, status, headers)
+        return _Response(result)
 
     def _match(self, req):
         for _rule, pattern, handlers, names in self._routes:

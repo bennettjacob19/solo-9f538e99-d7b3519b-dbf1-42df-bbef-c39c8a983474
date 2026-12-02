@@ -21,6 +21,7 @@
     .INTERRUPTED { color: #b91c1c; font-weight: 700; }
     .up { color: #047857; font-weight: 600; }
     .down { color: #b91c1c; font-weight: 700; }
+    .waiting { color: #1d4ed8; font-weight: 600; }
     form { display: inline-block; margin-right: 8px; }
     .muted { color: #6b7280; font-size: 12px; }
     code { background: #f3f4f6; padding: 1px 5px; border-radius: 4px; }
@@ -48,7 +49,7 @@
       <td><code>{{ w.worker_id }}</code></td>
       <td class="{{ 'up' if w.alive else 'down' }}">{{ '运行中' if w.alive else '已停止/无心跳' }}</td>
       <td>{{ w.heartbeat_age }}</td>
-      <td>{% if w.inflight_task %}{{ w.inflight_task.id }} ← {{ w.inflight_task.source_file }}{% else %}—{% endif %}</td>
+      <td>{% if w.inflight_task %}{{ w.inflight_task.id }} ← {{ w.inflight_task.source_file }}{% endif %}{% if not w.inflight_task and w.alive and w.waiting %}<span class="waiting">空闲 · 长轮询等候派单（派单即唤醒）</span>{% endif %}{% if not w.inflight_task and not (w.alive and w.waiting) %}—{% endif %}</td>
       <td class="muted">
         强停：<code>docker compose kill {{ w.worker_id }}</code><br>
         重启：<code>docker compose start {{ w.worker_id }}</code>
@@ -58,6 +59,8 @@
   </table>
 
   <h2>下发压缩任务（选择空闲进程）</h2>
+  <p class="muted">空闲归档进程在 web 端长轮询等候，不再每秒查队列；提交派单后立即唤醒符合条件的进程。
+    指定进程的任务只会被该进程领取；“任意空闲进程”的任务由第一个原子认领成功的进程领走。</p>
   {% for s in samples %}
     <form method="post" action="/tasks">
       <input type="hidden" name="source_file" value="{{ s }}">
